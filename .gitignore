@@ -1,0 +1,22 @@
+# Tailscale Secrets
+tsnet-state/
+
+# environments
+.env
+.env.local
+
+# binaries and dependencies
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+go.sum
+
+# my notes
+keys.txt
+
+# OS and IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/

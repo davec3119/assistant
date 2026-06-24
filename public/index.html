@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset=""UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Local AI Assistant</title>
+    <style>
+        body { font-family: Arial, Helvetica, sans-serif; padding: 20px; max-width: 600px; margin: auto;}
+        button {padding: 10px 20px; font-size: 16px; margin-bottom: 20px; cursor: pointer;}
+        #log { margin-top: 20px; line-height: 1.5;}
+    </style>
+</head>
+<body>
+    <h1>Voice Assistant</h1>
+    <button id="talk-btn">Wake Up Assistant</button>
+
+    <div style="margin-bottom: 20px;">
+        <label for="model-switch"><B>AI Engine: </B></label>
+        <select id="model-switch" style="padding: 5px; font-size: 16px;">
+            <option value="local">Local (Gemma 4 12B)</option>
+            <option value="external">External (GPT Fast)</option>
+            <option value="hermes">Hermes Agent</option>
+        </select>
+    </div>
+    <div id="status">Waiting...</div>
+    <div id="log"></div></div>
+
+    <script>
+        const talkBtn = document.getElementById('talk-btn');
+        const statusEl = document.getElementById('status');
+        const logEl = document.getElementById('log');
+
+        // Check for name in the querystring
+        const urlParams = new URLSearchParams(window.location.search);
+        let hasGreeted = false;
+
+        // get type of model (internal or external)
+        const modelSwitch = document.getElementById('model-switch');
+
+        // unlock Audio object by playing a short bit of audio (for iOS)
+        const globalIOSAudio = new Audio();
+
+        // flag for continuous listening
+        let isAutoListening = false;
+
+        // store the last response from AI. Use this to detect any feedback audio
+        let lastAIResponse = "";
+
+        // timer to track silence
+        let silenceTimer = null;
+
+        // global lock - prevents duplicates while the microphone is listening
+        let isFetchingResponse = false;
+
+        // check mic status to prevent trying to start mic when it is already running
+        let isMicRunning = false;
+        let isAttemptingToStart = false;
+
+        // Set up browser speech recognition
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let recognition = null;
+        let isSttSupported = false;
+
+        if (SpeechRecognition) {
+            recognition = new SpeechRecognition();
+            recognition.continuous = true; //Stop listening after one sentence - changed to true for keep listening (barge-in)
+            recognition.interimResults = true;
+            isSttSupported = true;
+        }
+
+        // Set up browser text to speech
+        const synth = window.speechSynthesis;
+        let systemVoices = [];
+        if (synth.onvoiceschanged !== undefined) synth.onvoiceschanged = () => {systemVoices = synth.getVoices(); };
+        systemVoices = synth.getVoices();
+
+        let safariWatchdog = null;
+
+        // fetch the user's Tailscale identity
+        async function resolveTailscaleUser() {
+            try {
+                const response = await fetch('/api/whoami');
+                const user = await response.json();
+
+                console.log("User: ", user.name, `(${user.login_name})`);
+
+                if(user.name) {
+                    statusEl.innerText = `Connected as: ${user.login_name}`;
+
+                    // set username var so page can access it
+                    window.userName = user.name;
+                }
+            } catch (e) {
+                console.warn("Could not fetch Tailscale profile:", e);
+            }
+        }
+
+        // call resolveTailscaleUser when page loads
+        window.addEventListener('DOMContentLoaded', resolveTailscaleUser);
+
+        // Browser TTS (robot voice) - we are using this for local Gemma and fallback
+        function speak(text, onComplete) {
+
+            clearTimeout(safariWatchdog);
+            synth.cancel();
+
+            // find the browser's default English voice
+            const utterance = new SpeechSynthesisUtterance(text);
+            if(systemVoices.length > 0) {
+                const englishVoice = systemVoices.find(v => v.lang.startsWith('en'));
+                if (englishVoice) utterance.voice = englishVoice;
+            }
+            utterance.rate = 1.0;
+
+            let hasExecutedCallback = false;
+            const triggerNextStep = () => {
+                if (hasExecutedCallback) return;
+                hasExecutedCallback = true;
+                clearTimeout(safariWatchdog);
+                if(onComplete) onComplete();
+            }
+
+            utterance.onend = triggerNextStep;
+            utterance.onerror = triggerNextStep;
+
+            const estimateDuration = (text.split(" ").length * 400) + 1500;
+            safariWatchdog = setTimeout(triggerNextStep, estimateDuration);
+
+            synth.speak(utterance);
+        }
+
+
+        // Audio router
+        function playResponse(aiText, base64Audio, onComplete){
+            // check for valid base64 audio
+            if (base64Audio && base64Audio.trim() !== "") {
+                // initialize the HTML5 audio using base64 data URI format
+                //const audio = new Audio("data:audio/mp3;base64," + base64Audio);
+                globalIOSAudio.src = "data:audio/mp3;base64," + base64Audio;
+
+                // Call .play() inside the touch/click context window
+                try {
+                    globalIOSAudio.play();
+                } catch(e) {
+                    console.warn("Audio play is blocked:", e);
+                    statusEl.innerText("Audio playback blocked");
+                    speak(aiText, onComplete);  // fall back to robot audio
+                    return;
+                }
+
+                // once the audio finishes playing, call onComplete
+                globalIOSAudio.onended = () => {
+                    if(onComplete) onComplete();
+                };
+
+                globalIOSAudio.onerror = () => {
+                    console.error("MP3 playback error. Falling back to local browser audio.");
+                    statusEl.innerText("Error in playback");
+                    speak(aiText, onComplete);
+                };
+            } else {
+                // No audio provided - use browser audio
+                speak(aiText, onComplete);
+            }
+        }
+
+        talkBtn.onclick = () => {
+            const isAISpeaking = (globalIOSAudio && !globalIOSAudio.paused && !globalIOSAudio.ended && globalIOSAudio.currentTime > 0) || synth.speaking;
+
+            // if AI  is currently talking, stop it and listen
+            if (isAISpeaking) {
+                console.log("Speech interrupted");
+                stopAllSpeech();
+
+                // set delay of 200ms to make sure that the speaker is off before reopening mic
+                setTimeout(() => {
+                    startListening();
+                    talkBtn.innerText = "Stop convo";
+                    statusEl.innerText = "Listening...";
+                }, 200);
+                return;
+            }
+
+            // autolistening - if we are already running, stop everything and reset buttons
+            if(isAutoListening) {
+                isAutoListening = false;
+
+                if(isMicRunning) {
+                    try{recognition.abort(); } catch(e) {}
+                }
+                // clear all pending TTS voices
+                try {
+                    window.speechSynthesis.cancel();
+                } catch(e) {}
+
+                // clear old message
+                lastAIResponse = "";
+
+                talkBtn.innerText = "Start convo";
+                statusEl.innerText = "Session stopped";
+                modelSwitch.disabled = false;
+                talkBtn.disabled = false;
+                return;
+            }
+
+            // otherwise start continuous listening loop
+            isAutoListening = true;
+            talkBtn.innerText = "Stop convo";
+
+            try {
+                const AudioContext = window.AudioContext || window.webkitAudioContext;
+                const audioCtx = new AudioContext;
+                if (audioCtx.state  === 'suspended') audioCtx.resume();
+            } catch(e) {}
+
+            // say somethng silent to unlock speech audio
+            const dummy = new SpeechSynthesisUtterance(' ');
+            dummy.volume = 0;
+            synth.speak(dummy);
+
+            // play a silent wav file to unlock iOS audio
+            globalIOSAudio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAAA";
+            globalIOSAudio.play().catch(e => console.warn("iOS warmup audio failed:", e));
+
+            talkBtn.disabled = false;
+            modelSwitch.disabled = true;    //disable switch while talking
+
+            // Initial greeting
+            if (!hasGreeted && userName && userName.trim() !== ""){
+                hasGreeted = true;
+                statusEl.innerText = "Speaking...";
+                setTimeout(() => {
+                    speak(`Hello ${userName}! What can I do for you today?`, startListening);
+                }, 200);
+            } else {
+
+                if (!isMicRunning) {
+                     statusEl.innerText = "Initializing mic";
+                    // add a small timeout to ensure that the mic has completed stopping (if the user pressed the Stop button)
+                    setTimeout(startListening, 150);                   
+                } else {
+                    statusEl.innerText = "Listening...";
+                }
+
+            }   
+        };
+
+        function startListening() {
+
+            // check if Stt is supported. If not, show textbox
+            if (!isSttSupported) {
+                showTextFallback("STT not supported");
+                return;
+            }
+
+            // check to see if mic is open. If it is, don't try to start it
+            if (isMicRunning || isAttemptingToStart) {
+                console.log("Preventing duplicate mic start");
+                statusEl.innerText = "Listening..."
+                return;
+            }
+
+            // Start listening
+            statusEl.innerText = "Listening...";
+            try {
+                recognition.start();
+            } catch(e) {
+                console.error("Mic error:", e);
+                showTextFallback("Could not open microphone");
+            }
+        }
+
+
+        async function sendToBackend(promptText) {
+            // read dropdown value to determine what model the user has selected
+            const targetModel = modelSwitch.value;
+
+            // send settings to backend
+            const response = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    prompt: promptText,
+                    target: targetModel 
+                })
+            });
+
+            return await response.json();
+        }
+
+        function showTextFallback(reason){
+
+            // Show textbox if STT is not supported
+            statusEl.innerText = `${reason} Type below:`;
+            talkBtn.disabled = false;
+            modelSwitch.disabled = false;
+            talkBtn.innerText = "Submit Prompt";
+
+            if (!document.getElementById('fallback-input')){
+
+                // Show text box
+                const input = document.createElement('input');
+                input.id = 'fallback-input';
+                input.type = 'text';
+                input.placeholder = "Type your question...";
+                input.style.width = "100%"; input.style.padding = "10px"; input.style.marginTop = "10px";
+                logEl.parentNode.insertBefore(input, logEl);
+
+                // button is clicked - send to backend
+                talkBtn.onclick = async () => {
+                    const text = input.value.trim();
+                    if (!text) return;
+                    input.value = '';
+                    logEl.innerHTML += `<div><b>You:</b> ${text}</div>`;
+                    statusEl.innerText = "Thinking...";
+                    modelSwitch.disabled = true;
+
+                    try {
+                        const data = await sendToBackend(text);
+                        const aiResponseText = data.response;
+                        const audioBase64 = data.audio_base64;
+
+                        // Show response
+                        logEl.innerHTML += '<div><b>Assistant:</b> ${aiResponseText}</div><br>';
+                        statusEl.innerText = "Speaking...";
+
+                        // play response
+                        playResponse(aiResponseText, audioBase64, () => {
+                            statusEl.innerText = "Ready";
+                            modelSwitch.disabled = false;
+                            talkBtn.disabled = false;
+                        });
+
+                    } catch (err) {
+                        statusEl.innerText = "Error reaching backend";
+                        modelSwitch.disabled = false;
+                    }
+                };
+            }
+        }
+    
+
+        if(isSttSupported) {
+
+            recognition.onresult = async (event) => {                
+                
+                // if backend is loading an answer, block all speech processing
+                if (isFetchingResponse) {
+                    console.log("Request in progress. Ignoring new voices");
+                    return;
+                }
+
+                // get the current transcription block
+                const resultIndex = event.resultIndex;
+                const transcript = event.results[resultIndex][0].transcript.trim();
+                //const isFinal = event.results[resultIndex].isFinal;
+
+                statusEl.innerText = `Hearing: "${transcript}..."`;
+
+                // every time mic hears a word, reset the 0.8 second timer
+                clearTimeout(silenceTimer);
+
+                // Submit the sentence when 800ms of silence are detected
+                silenceTimer = setTimeout(async() => {
+
+                    // double-check the lock before fetching
+                    if (isFetchingResponse) return;
+
+                    // check to see if the microphone is picking up feedback from the AI voice
+                    // Not necessary because mic shouldn't be on when AI is speaking
+                    if(lastAIResponse.toLowerCase().includes(transcript.toLowerCase()) && transcript.length > 3) {
+                        console.warn("Feedback loop detected");
+                        return;
+                    }
+                    console.log("Submitting prompt:", transcript);
+
+                    // lock to block any new audio
+                    isFetchingResponse = true;
+
+                    // Stop the mic while the LLM thinks
+                    try {recognition.stop(); } catch(e) {}
+                    stopAllSpeech();
+
+                    logEl.innerHTML += `<div><b>You:</b> ${transcript}</div>`;
+                    statusEl.innerText = "Thinking...";
+
+                    // send user's prompt to backend
+                    try {
+                        const data = await sendToBackend(transcript);
+                        const aiResponseText = data.response;
+                        lastAIResponse = aiResponseText;
+                        const audioBase64 = data.audio_base64;                    
+
+                        // unlock before playback
+                        isFetchingResponse = false;
+
+                        // write response to page
+                        logEl.innerHTML += `<div><b>Assistant:</b> ${aiResponseText}</div><br>`;
+                        statusEl.innerText = "Speaking...";
+
+                        // play audio of response
+                        playResponse(aiResponseText, audioBase64, () => {
+
+                            if(isAutoListening) {
+                                startListening();   // turn mic on
+                            } else {
+                                statusEl.innerText = "Click 'Talk' to speak again";
+                                //talkBtn.disabled = false;
+                                modelSwitch.disabled = false;
+                                talkBtn.innerText = "Talk";
+                            }
+                        })
+
+                    } catch (err) {
+                        console.error("ERROR: ", err);
+                        statusEl.innerText = `Error: ${err.message || err}` //"Error reaching backend 5.";
+                        talkBtn.disabled = false;
+                        modelSwitch.disabled = false;
+                        talkBtn.innerText = "Talk";
+
+                        // ****
+                        isFetchingResponse = false;
+                    }
+                }, 800); // 800 ms of silence
+            };
+
+            // stopAllSpeech() if a sound is detected
+            recognition.onsoundstart = () => {
+                const isAISpeaking = (globalIOSAudio && !globalIOSAudio.pause) || synth.speaking;
+
+                if (isAISpeaking) {
+                    console.log("Voice interruption detected");
+                    stopAllSpeech();
+
+                    statusEl.innerText = "Interrupted. Now listening."
+                }
+            };
+
+            recognition.onerror = (event) => {
+
+                // log errors to console
+                //console.error("Error:", event.error);
+
+                if (event.error === 'no-speech') {
+                    console.log("User stopped talking")
+                    if(isAutoListening) {
+                        // user was quiet. Restart mic
+                        try {recognition.start(); } catch(e) {}
+                        return;
+                    }
+                    statusEl.innerText = "No speech detected. Please try it again.";
+                } else if (event.error === 'aborted') {
+                    console.log("User pressed stop button");
+                    statusEl.innerText = "Stopped convo";
+                    isAutoListening = false;
+                    isFetchingResponse = false;
+                    talkBtn.innerText = "Start Convo";
+                    modelSwitch.disabled = false;
+                    talkBtn.disabled = false;
+                    return;
+                } else if (event.error === 'not-allowed') {
+                    statusEl.innerText = "Microphone blocked.";
+                    isAutoListening = false;
+                } else { 
+                        isAutoListening = false;
+                        showTextFallback(`Mic error: ${event.error}.`); 
+                        return; 
+                }
+
+                modelSwitch.disabled = false;
+                talkBtn.innerText = "Talk";
+            };
+
+            recognition.onstart = () => {
+                console.log("Mic is active");
+                isMicRunning = true;
+                isAttemptingToStart = false;
+            };
+
+            recognition.onend = () => {
+                console.log("Mic is closed");
+                isMicRunning = false;
+                isAttemptingToStart = false;
+            };
+        } else {
+            showTextFallback("Voice recognition not supported.");
+        }
+
+
+        function stopAllSpeech() {
+
+            // shut down HTML5 audio player
+            try {
+                globalIOSAudio.onended = null;
+                globalIOSAudio.onerror = null;
+                globalIOSAudio.pause();
+
+                // play a silent wav file to release sound channels
+                globalIOSAudio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAAA";
+            } catch(e) {
+                console.warn("Error resetting HTML5 audio channel");
+            }
+
+            try {
+                // stop the browser's speech engine
+                synth.cancel(); 
+
+                // test for iOS
+                //const purgeUtterance = new SpeechSynthesisUtterance(' ');
+                //purgeUtterance.volume = 0;
+                //purgeUtterance.rate = 10;   // make faster to finish in 1 millisecond
+                //synth.speak(purgeUtterance);
+                //synth.cancel(); // cancel it again
+            } catch(e) {}
+
+            // clear Safari watchdogs that were waiting for speech to finish
+            clearTimeout(safariWatchdog);
+        }
+    </script>
+
+
+
+</body>
+</html>
